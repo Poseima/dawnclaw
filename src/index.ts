@@ -44,6 +44,13 @@ import { startSchedulerLoop } from './task-scheduler.js';
 import { NewMessage, RegisteredGroup, Session } from './types.js';
 import { loadJson, saveJson } from './utils.js';
 import { logger } from './logger.js';
+import {
+  cleanupStaleFiles,
+  sendMediaMessage,
+  startLateResponseHandler,
+  writeAvatarRequest,
+  waitForAvatarResponse,
+} from './avatar-bridge.js';
 
 const GROUP_SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
@@ -179,12 +186,78 @@ function getAvailableGroups(): AvailableGroup[] {
     }));
 }
 
+async function forwardToAvatar(
+  msg: NewMessage,
+  group: RegisteredGroup,
+  contextMessages: NewMessage[] = [],
+): Promise<void> {
+  const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+  // Build context from missed messages (exclude the trigger message itself)
+  let contextText = '';
+  if (contextMessages.length > 1) {
+    const prior = contextMessages.slice(0, -1);
+    const lines = prior.map((m) => `[${m.sender_name}]: ${m.content}`);
+    contextText = `<conversation_context>\n${lines.join('\n')}\n</conversation_context>\n\n`;
+  }
+
+  const request = {
+    id: requestId,
+    type: 'whatsapp_message' as const,
+    chatJid: msg.chat_jid,
+    senderName: msg.sender_name || 'Unknown',
+    text: contextText + msg.content.trim(),
+    mediaPath: msg.media_path || null,
+    mediaType: msg.media_type || null,
+    timestamp: new Date().toISOString(),
+  };
+
+  writeAvatarRequest(request);
+  logger.info({ requestId, chatJid: msg.chat_jid, group: group.name, contextCount: contextMessages.length - 1 }, 'Forwarded message to avatar');
+
+  await setTyping(msg.chat_jid, true);
+  const response = await waitForAvatarResponse(requestId);
+  await setTyping(msg.chat_jid, false);
+
+  if (response) {
+    if (response.text) {
+      await sendMessage(msg.chat_jid, `${ASSISTANT_NAME}: ${response.text}`);
+    }
+    for (const filePath of response.attachments) {
+      try {
+        await sendMediaMessage(sock, msg.chat_jid, filePath);
+      } catch (err) {
+        logger.error({ requestId, filePath, err }, 'Failed to send media attachment');
+      }
+    }
+    lastAgentTimestamp[msg.chat_jid] = msg.timestamp;
+    logger.info({ requestId, attachments: response.attachments.length }, 'Avatar response sent to WhatsApp');
+  } else {
+    logger.warn({ requestId }, 'No avatar response received');
+  }
+}
+
 async function processMessage(msg: NewMessage): Promise<void> {
   const group = registeredGroups[msg.chat_jid];
   if (!group) return;
 
   const content = msg.content.trim();
   const isMainGroup = group.folder === MAIN_GROUP_FOLDER;
+
+  // Forward to avatar if configured
+  if (group.avatarForward) {
+    const isTriggered = isMainGroup || TRIGGER_PATTERN.test(content);
+    if (!isTriggered) return; // Not triggered — message is already in DB for later context
+
+    // Build context from missed messages since last agent response
+    const sinceTimestamp = lastAgentTimestamp[msg.chat_jid] || '';
+    const missedMessages = getMessagesSince(msg.chat_jid, sinceTimestamp, ASSISTANT_NAME);
+
+    forwardToAvatar(msg, group, missedMessages).catch((err) =>
+      logger.error({ err, chatJid: msg.chat_jid }, 'Avatar forward error'),
+    );
+    return;
+  }
 
   // Main group responds to all messages; other groups require trigger prefix
   if (!isMainGroup && !TRIGGER_PATTERN.test(content)) return;
@@ -701,7 +774,21 @@ async function connectWhatsApp(): Promise<void> {
       }
     } else if (connection === 'open') {
       logger.info('Connected to WhatsApp');
-      
+
+      // Deliver avatar responses that arrived after the initial 5-min timeout
+      startLateResponseHandler(async (chatJid, response) => {
+        if (response.text) {
+          await sendMessage(chatJid, `${ASSISTANT_NAME}: ${response.text}`);
+        }
+        for (const filePath of response.attachments) {
+          try {
+            await sendMediaMessage(sock, chatJid, filePath);
+          } catch (err) {
+            logger.error({ chatJid, filePath, err }, 'Failed to send late media attachment');
+          }
+        }
+      });
+
       // Build LID to phone mapping from auth state for self-chat translation
       if (sock.user) {
         const phoneUser = sock.user.id.split(':')[0];
@@ -847,6 +934,7 @@ async function main(): Promise<void> {
   ensureContainerSystemRunning();
   initDatabase();
   logger.info('Database initialized');
+  cleanupStaleFiles();
   loadState();
   await connectWhatsApp();
 }

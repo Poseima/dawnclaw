@@ -39,6 +39,7 @@ export interface RegisteredGroup {
   trigger: string;
   added_at: string;
   containerConfig?: ContainerConfig;
+  avatarForward?: boolean;
 }
 
 export interface Session {
