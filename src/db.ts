@@ -77,6 +77,18 @@ export function initDatabase(): void {
   } catch {
     /* column already exists */
   }
+
+  // Add media columns if they don't exist (migration for existing DBs)
+  try {
+    db.exec(`ALTER TABLE messages ADD COLUMN media_path TEXT`);
+  } catch {
+    /* column already exists */
+  }
+  try {
+    db.exec(`ALTER TABLE messages ADD COLUMN media_type TEXT`);
+  } catch {
+    /* column already exists */
+  }
 }
 
 /**
@@ -175,6 +187,8 @@ export function storeMessage(
   chatJid: string,
   isFromMe: boolean,
   pushName?: string,
+  mediaPath?: string | null,
+  mediaType?: string | null,
 ): void {
   if (!msg.key) return;
 
@@ -191,7 +205,7 @@ export function storeMessage(
   const msgId = msg.key.id || '';
 
   db.prepare(
-    `INSERT OR REPLACE INTO messages (id, chat_jid, sender, sender_name, content, timestamp, is_from_me) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT OR REPLACE INTO messages (id, chat_jid, sender, sender_name, content, timestamp, is_from_me, media_path, media_type) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     msgId,
     chatJid,
@@ -200,6 +214,8 @@ export function storeMessage(
     content,
     timestamp,
     isFromMe ? 1 : 0,
+    mediaPath || null,
+    mediaType || null,
   );
 }
 
@@ -213,7 +229,7 @@ export function getNewMessages(
   const placeholders = jids.map(() => '?').join(',');
   // Filter out bot's own messages by checking content prefix (not is_from_me, since user shares the account)
   const sql = `
-    SELECT id, chat_jid, sender, sender_name, content, timestamp
+    SELECT id, chat_jid, sender, sender_name, content, timestamp, media_path, media_type
     FROM messages
     WHERE timestamp > ? AND chat_jid IN (${placeholders}) AND content NOT LIKE ?
     ORDER BY timestamp

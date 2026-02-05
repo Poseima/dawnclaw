@@ -53,6 +53,8 @@ export interface NewMessage {
   sender_name: string;
   content: string;
   timestamp: string;
+  media_path: string | null;
+  media_type: string | null;
 }
 
 export interface ScheduledTask {

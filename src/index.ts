@@ -7,7 +7,9 @@ import { ProxyAgent as UndiciProxyAgent } from 'undici';
 import makeWASocket, {
   DisconnectReason,
   WASocket,
+  downloadMediaMessage,
   makeCacheableSignalKeyStore,
+  proto,
   useMultiFileAuthState,
 } from '@whiskeysockets/baileys';
 
@@ -46,6 +48,7 @@ import { loadJson, saveJson } from './utils.js';
 import { logger } from './logger.js';
 import {
   cleanupStaleFiles,
+  saveWhatsAppMedia,
   sendMediaMessage,
   startLateResponseHandler,
   writeAvatarRequest,
@@ -53,6 +56,17 @@ import {
 } from './avatar-bridge.js';
 
 const GROUP_SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+function getMediaInfo(msg: proto.IWebMessageInfo): { type: string; filename: string } | null {
+  const m = msg.message;
+  if (!m) return null;
+  if (m.imageMessage) return { type: 'image', filename: 'image.jpg' };
+  if (m.videoMessage) return { type: 'video', filename: 'video.mp4' };
+  if (m.audioMessage) return { type: 'audio', filename: 'audio.ogg' };
+  if (m.documentMessage) return { type: 'document', filename: m.documentMessage.fileName || 'document' };
+  if (m.stickerMessage) return { type: 'sticker', filename: 'sticker.webp' };
+  return null;
+}
 
 let sock: WASocket;
 let lastTimestamp = '';
@@ -824,7 +838,7 @@ async function connectWhatsApp(): Promise<void> {
 
   sock.ev.on('creds.update', saveCreds);
 
-  sock.ev.on('messages.upsert', ({ messages }) => {
+  sock.ev.on('messages.upsert', async ({ messages }) => {
     for (const msg of messages) {
       if (!msg.message) continue;
       const rawJid = msg.key.remoteJid;
@@ -832,7 +846,7 @@ async function connectWhatsApp(): Promise<void> {
 
       // Translate LID JID to phone JID if applicable
       const chatJid = translateJid(rawJid);
-      
+
       const timestamp = new Date(
         Number(msg.messageTimestamp) * 1000,
       ).toISOString();
@@ -842,11 +856,27 @@ async function connectWhatsApp(): Promise<void> {
 
       // Only store full message content for registered groups
       if (registeredGroups[chatJid]) {
+        // Download media if present
+        let mediaPath: string | null = null;
+        let mediaType: string | null = null;
+        const mediaInfo = getMediaInfo(msg);
+        if (mediaInfo) {
+          try {
+            const buffer = await downloadMediaMessage(msg, 'buffer', {});
+            mediaPath = saveWhatsAppMedia(buffer as Buffer, mediaInfo.filename);
+            mediaType = mediaInfo.type;
+          } catch (err) {
+            logger.warn({ err, chatJid }, 'Failed to download media');
+          }
+        }
+
         storeMessage(
           msg,
           chatJid,
           msg.key.fromMe || false,
           msg.pushName || undefined,
+          mediaPath,
+          mediaType,
         );
       }
     }
