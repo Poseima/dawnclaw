@@ -890,18 +890,26 @@ async function startMessageLoop(): Promise<void> {
   }
   messageLoopRunning = true;
   logger.info(`NanoClaw running (trigger: @${ASSISTANT_NAME})`);
+  let processedIds = new Set<string>();
 
   while (true) {
     try {
       const jids = Object.keys(registeredGroups);
       const { messages } = getNewMessages(jids, lastTimestamp, ASSISTANT_NAME);
 
-      if (messages.length > 0)
-        logger.info({ count: messages.length }, 'New messages');
-      for (const msg of messages) {
+      // Filter out already-processed messages (needed because >= can return same-timestamp msgs)
+      const newMessages = messages.filter((m) => !processedIds.has(m.id));
+
+      if (newMessages.length > 0)
+        logger.info({ count: newMessages.length }, 'New messages');
+      for (const msg of newMessages) {
         try {
           await processMessage(msg);
-          // Only advance timestamp after successful processing for at-least-once delivery
+          processedIds.add(msg.id);
+          // Reset processed set when timestamp advances (old IDs no longer relevant)
+          if (msg.timestamp > lastTimestamp) {
+            processedIds = new Set<string>([msg.id]);
+          }
           lastTimestamp = msg.timestamp;
           saveState();
         } catch (err) {
