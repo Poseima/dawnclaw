@@ -276,6 +276,11 @@ async function processMessage(msg: NewMessage): Promise<void> {
   // Main group responds to all messages; other groups require trigger prefix
   if (!isMainGroup && !TRIGGER_PATTERN.test(content)) return;
 
+  if (!containerSystemAvailable) {
+    logger.warn({ group: group.name }, 'Container system unavailable, skipping non-avatar message');
+    return;
+  }
+
   // Get all messages since last agent interaction so the session has full context
   const sinceTimestamp = lastAgentTimestamp[msg.chat_jid] || '';
   const missedMessages = getMessagesSince(
@@ -928,45 +933,36 @@ async function startMessageLoop(): Promise<void> {
   }
 }
 
+let containerSystemAvailable = false;
+
 function ensureContainerSystemRunning(): void {
   try {
     execSync('container system status', { stdio: 'pipe' });
+    containerSystemAvailable = true;
     logger.debug('Apple Container system already running');
   } catch {
     logger.info('Starting Apple Container system...');
     try {
       execSync('container system start', { stdio: 'pipe', timeout: 30000 });
+      containerSystemAvailable = true;
       logger.info('Apple Container system started');
     } catch (err) {
-      logger.error({ err }, 'Failed to start Apple Container system');
-      console.error(
-        '\n╔════════════════════════════════════════════════════════════════╗',
-      );
-      console.error(
-        '║  FATAL: Apple Container system failed to start                 ║',
-      );
-      console.error(
-        '║                                                                ║',
-      );
-      console.error(
-        '║  Agents cannot run without Apple Container. To fix:           ║',
-      );
-      console.error(
-        '║  1. Install from: https://github.com/apple/container/releases ║',
-      );
-      console.error(
-        '║  2. Run: container system start                               ║',
-      );
-      console.error(
-        '║  3. Restart NanoClaw                                          ║',
-      );
-      console.error(
-        '╚════════════════════════════════════════════════════════════════╝\n',
-      );
-      throw new Error('Apple Container system is required but failed to start');
+      logger.warn({ err }, 'Apple Container system not available. Container agents disabled; avatar-forwarding groups will still work.');
+      containerSystemAvailable = false;
     }
   }
 }
+
+// Baileys creates internal ReadStreams for media encryption that emit unhandled
+// 'error' events when uploads fail (temp file already cleaned up). Prevent crash.
+process.on('uncaughtException', (err: NodeJS.ErrnoException) => {
+  if (err.code === 'ENOENT' && err.syscall === 'open' && err.path?.includes('-enc')) {
+    logger.warn({ path: err.path }, 'Ignored baileys temp file cleanup error');
+    return;
+  }
+  logger.error({ err }, 'Uncaught exception');
+  process.exit(1);
+});
 
 async function main(): Promise<void> {
   ensureContainerSystemRunning();
