@@ -1,6 +1,8 @@
 import { exec, execSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
+import { HttpsProxyAgent } from 'https-proxy-agent';
+import { ProxyAgent as UndiciProxyAgent } from 'undici';
 
 import makeWASocket, {
   DisconnectReason,
@@ -655,6 +657,11 @@ async function connectWhatsApp(): Promise<void> {
 
   const { state, saveCreds } = await useMultiFileAuthState(authDir);
 
+  const proxyUrl = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.http_proxy;
+  const agent = proxyUrl ? new HttpsProxyAgent(proxyUrl) : undefined;
+  const fetchAgent = proxyUrl ? new UndiciProxyAgent(proxyUrl) : undefined;
+  if (agent) logger.info({ proxyUrl }, 'Using proxy for WhatsApp connection');
+
   sock = makeWASocket({
     auth: {
       creds: state.creds,
@@ -663,6 +670,8 @@ async function connectWhatsApp(): Promise<void> {
     printQRInTerminal: false,
     logger,
     browser: ['NanoClaw', 'Chrome', '1.0.0'],
+    agent,
+    fetchAgent: fetchAgent as any,
   });
 
   sock.ev.on('connection.update', (update) => {
