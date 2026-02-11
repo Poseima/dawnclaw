@@ -8,6 +8,8 @@ import makeWASocket, {
   DisconnectReason,
   WASocket,
   downloadMediaMessage,
+  extractMessageContent,
+  jidNormalizedUser,
   makeCacheableSignalKeyStore,
   proto,
   useMultiFileAuthState,
@@ -47,6 +49,12 @@ import { NewMessage, RegisteredGroup, Session } from './types.js';
 import { loadJson, saveJson } from './utils.js';
 import { logger } from './logger.js';
 import {
+  handleApprovalTextReply,
+  handlePollVote,
+  shouldIgnoreApprovalMessage,
+  startApprovalHandler,
+} from './approval-handler.js';
+import {
   cleanupStaleFiles,
   saveWhatsAppMedia,
   sendMediaMessage,
@@ -57,8 +65,34 @@ import {
 
 const GROUP_SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
+const MEDIA_DOWNLOAD_RETRY_DELAYS_MS = [0, 1000, 3000, 7000];
+const MEDIA_DOWNLOAD_CONNECT_TIMEOUT_MS = 60_000;
+const OUTBOUND_ECHO_TTL_MS = 10 * 60 * 1000;
+const MAX_BOUNDARY_MESSAGE_KEYS = 2000;
+
+function isRetryableMediaDownloadError(err: unknown): boolean {
+  let msg = '';
+  if (err instanceof Error) msg = err.message;
+  else if (typeof err === 'string') msg = err;
+  else {
+    try {
+      msg = JSON.stringify(err);
+    } catch {
+      msg = String(err);
+    }
+  }
+
+  return (
+    msg.includes('Connect Timeout Error') ||
+    msg.includes('UND_ERR_CONNECT_TIMEOUT') ||
+    msg.includes('fetch failed') ||
+    msg.includes('ETIMEDOUT') ||
+    msg.includes('ECONNRESET')
+  );
+}
+
 function getMediaInfo(msg: proto.IWebMessageInfo): { type: string; filename: string } | null {
-  const m = msg.message;
+  const m = extractMessageContent(msg.message);
   if (!m) return null;
   if (m.imageMessage) return { type: 'image', filename: 'image.jpg' };
   if (m.videoMessage) return { type: 'video', filename: 'video.mp4' };
@@ -68,17 +102,67 @@ function getMediaInfo(msg: proto.IWebMessageInfo): { type: string; filename: str
   return null;
 }
 
+type IncomingMessageClass = 'approval_control' | 'noise_empty' | 'conversation';
+
+function getMessageTextForRouting(content: proto.IMessage | undefined): string {
+  if (!content) return '';
+  return (
+    content.conversation ||
+    content.extendedTextMessage?.text ||
+    content.imageMessage?.caption ||
+    content.videoMessage?.caption ||
+    content.documentMessage?.caption ||
+    ''
+  ).trim();
+}
+
+function classifyIncomingMessage(msg: proto.IWebMessageInfo): IncomingMessageClass {
+  const content = extractMessageContent(msg.message);
+  if (!content) return 'noise_empty';
+
+  if (content.pollCreationMessage || content.pollUpdateMessage) {
+    return 'approval_control';
+  }
+
+  const hasMedia = Boolean(
+    content.imageMessage ||
+    content.videoMessage ||
+    content.audioMessage ||
+    content.documentMessage ||
+    content.stickerMessage,
+  );
+
+  const text = getMessageTextForRouting(content);
+  if (!text && !hasMedia) return 'noise_empty';
+
+  return 'conversation';
+}
+
 let sock: WASocket;
 let lastTimestamp = '';
 let sessions: Session = {};
 let registeredGroups: Record<string, RegisteredGroup> = {};
 let lastAgentTimestamp: Record<string, string> = {};
+let boundaryMessageKeys = new Set<string>();
 // LID to phone number mapping (WhatsApp now sends LID JIDs for self-chats)
 let lidToPhoneMap: Record<string, string> = {};
+// Track outbound message IDs so their WhatsApp echoes are not re-processed as inbound user input.
+const outboundMessageIds = new Map<string, number>(); // msgId -> expiresAt
 // Guards to prevent duplicate loops on WhatsApp reconnect
 let messageLoopRunning = false;
 let ipcWatcherRunning = false;
 let groupSyncTimerStarted = false;
+
+function rememberOutboundMessageId(messageId: string | null | undefined): void {
+  if (!messageId) return;
+  outboundMessageIds.set(messageId, Date.now() + OUTBOUND_ECHO_TTL_MS);
+}
+
+function pruneOutboundEchoIds(now = Date.now()): void {
+  for (const [id, expiresAt] of outboundMessageIds) {
+    if (expiresAt <= now) outboundMessageIds.delete(id);
+  }
+}
 
 /**
  * Translate a JID from LID format to phone format if we have a mapping.
@@ -95,6 +179,24 @@ function translateJid(jid: string): string {
   return jid;
 }
 
+function shouldIgnoreOutboundEcho(msg: proto.IWebMessageInfo): boolean {
+  const msgId = msg.key?.id;
+  if (!msgId) return false;
+
+  const expiresAt = outboundMessageIds.get(msgId);
+  if (!expiresAt) return false;
+
+  const now = Date.now();
+  if (expiresAt <= now) {
+    outboundMessageIds.delete(msgId);
+    return false;
+  }
+
+  const chatJid = translateJid(msg.key?.remoteJid || '');
+  logger.info({ msgId, chatJid }, 'Ignoring known outbound message echo by id');
+  return true;
+}
+
 async function setTyping(jid: string, isTyping: boolean): Promise<void> {
   try {
     await sock.sendPresenceUpdate(isTyping ? 'composing' : 'paused', jid);
@@ -103,21 +205,59 @@ async function setTyping(jid: string, isTyping: boolean): Promise<void> {
   }
 }
 
+function buildMessageBoundaryKey(msg: Pick<NewMessage, 'chat_jid' | 'id'>): string {
+  return `${msg.chat_jid}:${msg.id || ''}`;
+}
+
+function addBoundaryMessageKey(messageKey: string): void {
+  if (boundaryMessageKeys.has(messageKey)) {
+    boundaryMessageKeys.delete(messageKey);
+  }
+  boundaryMessageKeys.add(messageKey);
+
+  while (boundaryMessageKeys.size > MAX_BOUNDARY_MESSAGE_KEYS) {
+    const oldest = boundaryMessageKeys.values().next().value;
+    if (!oldest) break;
+    boundaryMessageKeys.delete(oldest);
+  }
+}
+
 function loadState(): void {
   const statePath = path.join(DATA_DIR, 'router_state.json');
   const state = loadJson<{
     last_timestamp?: string;
     last_agent_timestamp?: Record<string, string>;
+    boundary_message_keys?: string[];
   }>(statePath, {});
   lastTimestamp = state.last_timestamp || '';
   lastAgentTimestamp = state.last_agent_timestamp || {};
+  const rawBoundaryKeys = Array.isArray(state.boundary_message_keys)
+    ? state.boundary_message_keys.filter(
+      (key): key is string => typeof key === 'string' && key.length > 0,
+    )
+    : [];
+  if (rawBoundaryKeys.length > MAX_BOUNDARY_MESSAGE_KEYS) {
+    logger.warn(
+      {
+        configuredCap: MAX_BOUNDARY_MESSAGE_KEYS,
+        storedCount: rawBoundaryKeys.length,
+      },
+      'Boundary message cursor exceeded cap, truncating oldest entries',
+    );
+  }
+  boundaryMessageKeys = new Set(
+    rawBoundaryKeys.slice(-MAX_BOUNDARY_MESSAGE_KEYS),
+  );
   sessions = loadJson(path.join(DATA_DIR, 'sessions.json'), {});
   registeredGroups = loadJson(
     path.join(DATA_DIR, 'registered_groups.json'),
     {},
   );
   logger.info(
-    { groupCount: Object.keys(registeredGroups).length },
+    {
+      groupCount: Object.keys(registeredGroups).length,
+      boundaryCursorSize: boundaryMessageKeys.size,
+    },
     'State loaded',
   );
 }
@@ -126,6 +266,7 @@ function saveState(): void {
   saveJson(path.join(DATA_DIR, 'router_state.json'), {
     last_timestamp: lastTimestamp,
     last_agent_timestamp: lastAgentTimestamp,
+    boundary_message_keys: Array.from(boundaryMessageKeys),
   });
   saveJson(path.join(DATA_DIR, 'sessions.json'), sessions);
 }
@@ -211,13 +352,22 @@ async function forwardToAvatar(
   let contextText = '';
   if (contextMessages.length > 1) {
     const prior = contextMessages.slice(0, -1);
-    const lines = prior.map((m) => `[${m.sender_name}]: ${m.content}`);
-    contextText = `<conversation_context>\n${lines.join('\n')}\n</conversation_context>\n\n`;
+    const lines = prior
+      .map((m) => {
+        const t = (m.content || '').trim();
+        if (!t) return null;
+        return `[${m.sender_name}]: ${t}`;
+      })
+      .filter((l): l is string => Boolean(l));
+
+    if (lines.length > 0)
+      contextText = `<conversation_context>\n${lines.join('\n')}\n</conversation_context>\n\n`;
   }
 
   const request = {
     id: requestId,
     type: 'whatsapp_message' as const,
+    groupFolder: group.folder,
     chatJid: msg.chat_jid,
     senderName: msg.sender_name || 'Unknown',
     text: contextText + msg.content.trim(),
@@ -239,7 +389,8 @@ async function forwardToAvatar(
     }
     for (const filePath of response.attachments) {
       try {
-        await sendMediaMessage(sock, msg.chat_jid, filePath);
+        const sentMediaMsgId = await sendMediaMessage(sock, msg.chat_jid, filePath);
+        rememberOutboundMessageId(sentMediaMsgId);
       } catch (err) {
         logger.error({ requestId, filePath, err }, 'Failed to send media attachment');
       }
@@ -256,6 +407,10 @@ async function processMessage(msg: NewMessage): Promise<void> {
   if (!group) return;
 
   const content = msg.content.trim();
+  if (!content && !msg.media_path) {
+    logger.debug({ msgId: msg.id, chatJid: msg.chat_jid }, 'Skipping non-conversational message');
+    return;
+  }
   const isMainGroup = group.folder === MAIN_GROUP_FOLDER;
 
   // Forward to avatar if configured
@@ -382,7 +537,8 @@ async function runAgent(
 
 async function sendMessage(jid: string, text: string): Promise<void> {
   try {
-    await sock.sendMessage(jid, { text });
+    const sent = await sock.sendMessage(jid, { text });
+    rememberOutboundMessageId(sent?.key?.id);
     logger.info({ jid, length: text.length }, 'Message sent');
   } catch (err) {
     logger.error({ jid, err }, 'Failed to send message');
@@ -751,7 +907,9 @@ async function connectWhatsApp(): Promise<void> {
 
   const proxyUrl = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.http_proxy;
   const agent = proxyUrl ? new HttpsProxyAgent(proxyUrl) : undefined;
-  const fetchAgent = proxyUrl ? new UndiciProxyAgent(proxyUrl) : undefined;
+  const fetchAgent = proxyUrl
+    ? new UndiciProxyAgent({ uri: proxyUrl, connectTimeout: MEDIA_DOWNLOAD_CONNECT_TIMEOUT_MS })
+    : undefined;
   if (agent) logger.info({ proxyUrl }, 'Using proxy for WhatsApp connection');
 
   sock = makeWASocket({
@@ -801,12 +959,17 @@ async function connectWhatsApp(): Promise<void> {
         }
         for (const filePath of response.attachments) {
           try {
-            await sendMediaMessage(sock, chatJid, filePath);
+            const sentMediaMsgId = await sendMediaMessage(sock, chatJid, filePath);
+            rememberOutboundMessageId(sentMediaMsgId);
           } catch (err) {
             logger.error({ chatJid, filePath, err }, 'Failed to send late media attachment');
           }
         }
       });
+
+      // Start approval handler for WhatsApp poll-based permission requests
+      const meId = sock.user?.id || '';
+      startApprovalHandler(sock, meId);
 
       // Build LID to phone mapping from auth state for self-chat translation
       if (sock.user) {
@@ -849,8 +1012,35 @@ async function connectWhatsApp(): Promise<void> {
       const rawJid = msg.key.remoteJid;
       if (!rawJid || rawJid === 'status@broadcast') continue;
 
+      const meId = sock.user?.id || '';
+
+      // Ignore helper instruction echoes sent by this process
+      if (shouldIgnoreApprovalMessage(msg)) continue;
+      pruneOutboundEchoIds();
+      if (shouldIgnoreOutboundEcho(msg)) continue;
+
+      // Intercept poll votes for approval polls before normal processing
+      const pollContent = extractMessageContent(msg.message);
+      if (pollContent?.pollUpdateMessage) {
+        const handled = handlePollVote(msg, meId);
+        if (handled) continue; // Our approval poll — skip normal message processing
+      }
+
       // Translate LID JID to phone JID if applicable
       const chatJid = translateJid(rawJid);
+
+      // Intercept numeric fallback replies (1/2/3/4) for active approvals
+      const handledTextApproval = handleApprovalTextReply(msg, meId, chatJid);
+      if (handledTextApproval) continue;
+
+      const incomingClass = classifyIncomingMessage(msg);
+      if (incomingClass !== 'conversation') {
+        logger.debug(
+          { chatJid, msgId: msg.key.id, incomingClass },
+          'Skipping non-conversational incoming message',
+        );
+        continue;
+      }
 
       const timestamp = new Date(
         Number(msg.messageTimestamp) * 1000,
@@ -866,12 +1056,49 @@ async function connectWhatsApp(): Promise<void> {
         let mediaType: string | null = null;
         const mediaInfo = getMediaInfo(msg);
         if (mediaInfo) {
-          try {
-            const buffer = await downloadMediaMessage(msg, 'buffer', {});
-            mediaPath = saveWhatsAppMedia(buffer as Buffer, mediaInfo.filename);
-            mediaType = mediaInfo.type;
-          } catch (err) {
-            logger.warn({ err, chatJid }, 'Failed to download media');
+          const downloadOpts: any = fetchAgent ? { options: { dispatcher: fetchAgent } } : {};
+          const ctx: any = {
+            logger,
+            reuploadRequest: (m: any) => sock.updateMediaMessage(m),
+          };
+
+          for (let attempt = 0; attempt < MEDIA_DOWNLOAD_RETRY_DELAYS_MS.length; attempt++) {
+            const delayMs = MEDIA_DOWNLOAD_RETRY_DELAYS_MS[attempt];
+            if (delayMs > 0)
+              await new Promise((resolve) => setTimeout(resolve, delayMs));
+
+            try {
+              const buffer = (await downloadMediaMessage(
+                msg,
+                'buffer',
+                downloadOpts,
+                ctx,
+              )) as Buffer;
+              mediaPath = saveWhatsAppMedia(buffer, mediaInfo.filename);
+              mediaType = mediaInfo.type;
+              break;
+            } catch (err) {
+              const retryable = isRetryableMediaDownloadError(err);
+              const isLast = attempt === MEDIA_DOWNLOAD_RETRY_DELAYS_MS.length - 1;
+
+              logger.warn(
+                {
+                  err,
+                  chatJid,
+                  rawJid,
+                  messageId: msg.key.id,
+                  attempt: attempt + 1,
+                  attempts: MEDIA_DOWNLOAD_RETRY_DELAYS_MS.length,
+                  retryable,
+                  proxyEnabled: Boolean(proxyUrl),
+                  mediaKind: mediaInfo.type,
+                  filename: mediaInfo.filename,
+                },
+                'Failed to download media',
+              );
+
+              if (!retryable || isLast) break;
+            }
           }
         }
 
@@ -895,27 +1122,44 @@ async function startMessageLoop(): Promise<void> {
   }
   messageLoopRunning = true;
   logger.info(`NanoClaw running (trigger: @${ASSISTANT_NAME})`);
-  let processedIds = new Set<string>();
 
   while (true) {
     try {
       const jids = Object.keys(registeredGroups);
       const { messages } = getNewMessages(jids, lastTimestamp, ASSISTANT_NAME);
 
-      // Filter out already-processed messages (needed because >= can return same-timestamp msgs)
-      const newMessages = messages.filter((m) => !processedIds.has(m.id));
+      if (messages.length > 0)
+        logger.info({ count: messages.length }, 'New messages');
+      for (const msg of messages) {
+        const messageKey = buildMessageBoundaryKey(msg);
+        if (
+          msg.timestamp === lastTimestamp &&
+          boundaryMessageKeys.has(messageKey)
+        ) {
+          logger.debug(
+            {
+              reason: 'boundary_replay_skip',
+              messageKey,
+              timestamp: msg.timestamp,
+              chatJid: msg.chat_jid,
+              msgId: msg.id,
+            },
+            'Skipping replayed boundary message after restart',
+          );
+          continue;
+        }
 
-      if (newMessages.length > 0)
-        logger.info({ count: newMessages.length }, 'New messages');
-      for (const msg of newMessages) {
         try {
           await processMessage(msg);
-          processedIds.add(msg.id);
-          // Reset processed set when timestamp advances (old IDs no longer relevant)
+
           if (msg.timestamp > lastTimestamp) {
-            processedIds = new Set<string>([msg.id]);
+            lastTimestamp = msg.timestamp;
+            boundaryMessageKeys = new Set<string>();
           }
-          lastTimestamp = msg.timestamp;
+          if (msg.timestamp === lastTimestamp) {
+            addBoundaryMessageKey(messageKey);
+          }
+
           saveState();
         } catch (err) {
           logger.error(

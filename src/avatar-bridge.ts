@@ -26,13 +26,39 @@ function ensureDirs(): void {
   fs.mkdirSync(AVATAR_MEDIA_DIR, { recursive: true });
 }
 
+const MAX_MEDIA_FILENAME_LENGTH = 120;
+
+function sanitizeMediaFilename(filename: string): string {
+  const base = path.basename(filename || 'document').normalize('NFC');
+
+  // Allow unicode letters/numbers and common safe filename chars.
+  // Replace whitespace and any other chars with underscore.
+  let safe = base
+    .replace(/[\u0000-\u001f\u007f/\\]+/g, '_')
+    .replace(/\s+/g, '_')
+    .replace(/[^\p{L}\p{N}._-]+/gu, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '');
+
+  if (!safe) safe = 'document';
+
+  if (safe.length > MAX_MEDIA_FILENAME_LENGTH) {
+    const ext = path.extname(safe);
+    const stem = ext ? safe.slice(0, -ext.length) : safe;
+    const maxStemLen = Math.max(1, MAX_MEDIA_FILENAME_LENGTH - ext.length);
+    safe = stem.slice(0, maxStemLen) + ext;
+  }
+
+  return safe;
+}
+
 /**
  * Save WhatsApp media (image, document, etc.) to the IPC media directory.
  * Returns the absolute file path where the media was saved.
  */
 export function saveWhatsAppMedia(buffer: Buffer, filename: string): string {
   ensureDirs();
-  const safeName = `${Date.now()}-${filename.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+  const safeName = `${Date.now()}-${sanitizeMediaFilename(filename)}`;
   const filePath = path.join(AVATAR_MEDIA_DIR, safeName);
   fs.writeFileSync(filePath, buffer);
   logger.info({ filePath }, 'Saved WhatsApp media for avatar');
@@ -46,6 +72,7 @@ export function saveWhatsAppMedia(buffer: Buffer, filename: string): string {
 export function writeAvatarRequest(data: {
   id: string;
   type: string;
+  groupFolder: string;
   chatJid: string;
   senderName: string;
   text: string;
@@ -117,7 +144,7 @@ export async function sendMediaMessage(
   jid: string,
   filePath: string,
   caption?: string,
-): Promise<void> {
+): Promise<string | null> {
   const buffer = fs.readFileSync(filePath);
   const ext = path.extname(filePath).toLowerCase();
   const fileName = path.basename(filePath);
@@ -139,8 +166,10 @@ export async function sendMediaMessage(
     };
   }
 
-  await sock.sendMessage(jid, content);
-  logger.info({ jid, filePath, ext }, 'Sent media message');
+  const sent = await sock.sendMessage(jid, content) as { key?: { id?: string } } | undefined;
+  const messageId = sent?.key?.id || null;
+  logger.info({ jid, filePath, ext, messageId }, 'Sent media message');
+  return messageId;
 }
 
 /**

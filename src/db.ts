@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import fs from 'fs';
 import path from 'path';
 
-import { proto } from '@whiskeysockets/baileys';
+import { extractMessageContent, getContentType, proto } from '@whiskeysockets/baileys';
 
 import { STORE_DIR } from './config.js';
 import { NewMessage, ScheduledTask, TaskRunLog } from './types.js';
@@ -192,12 +192,52 @@ export function storeMessage(
 ): void {
   if (!msg.key) return;
 
-  const content =
-    msg.message?.conversation ||
-    msg.message?.extendedTextMessage?.text ||
-    msg.message?.imageMessage?.caption ||
-    msg.message?.videoMessage?.caption ||
-    '';
+  // Baileys message shapes can be wrapped (ephemeral/viewOnce/documentWithCaptionMessage/etc).
+  // Use extractMessageContent + getContentType so captions (esp. document captions) are not lost.
+  let content = '';
+  const mContent = extractMessageContent(msg.message);
+  const contentType = mContent ? getContentType(mContent) : undefined;
+  if (mContent && contentType) {
+    switch (contentType) {
+      case 'conversation':
+        content = mContent.conversation || '';
+        break;
+      case 'extendedTextMessage':
+        content = mContent.extendedTextMessage?.text || '';
+        break;
+      case 'imageMessage':
+        content = mContent.imageMessage?.caption || '';
+        break;
+      case 'videoMessage':
+        content = mContent.videoMessage?.caption || '';
+        break;
+      case 'documentMessage':
+        content = mContent.documentMessage?.caption || '';
+        // If the user sent a document with no caption, keep a non-empty content so
+        // avatar-forwarding doesn't look like an "empty message".
+        if (!content && mContent.documentMessage?.fileName)
+          content = `(attachment) ${mContent.documentMessage.fileName}`;
+        break;
+      default:
+        content = '';
+        break;
+    }
+  }
+
+  // Fallback for unexpected shapes.
+  if (!content) {
+    content =
+      msg.message?.conversation ||
+      msg.message?.extendedTextMessage?.text ||
+      msg.message?.imageMessage?.caption ||
+      msg.message?.videoMessage?.caption ||
+      msg.message?.documentMessage?.caption ||
+      '';
+  }
+
+  // If we successfully downloaded media but still have no text/caption, keep a short placeholder.
+  // This prevents avatar-forwarding from looking like a blank user message.
+  if (!content && mediaPath) content = `(attachment) ${path.basename(mediaPath)}`;
 
   const timestamp = new Date(Number(msg.messageTimestamp) * 1000).toISOString();
   const sender = msg.key.participant || msg.key.remoteJid || '';
@@ -232,7 +272,8 @@ export function getNewMessages(
     SELECT id, chat_jid, sender, sender_name, content, timestamp, media_path, media_type
     FROM messages
     WHERE timestamp >= ? AND chat_jid IN (${placeholders}) AND content NOT LIKE ?
-    ORDER BY timestamp
+      AND (trim(content) <> '' OR media_path IS NOT NULL)
+    ORDER BY timestamp, chat_jid, id
   `;
 
   const rows = db
